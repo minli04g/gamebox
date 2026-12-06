@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:game_core/game_core.dart';
 
 import 'sudoku_logic.dart';
+import 'sudoku_source.dart';
 
 class SudokuScreen extends StatefulWidget {
   const SudokuScreen({super.key, required this.ctx});
@@ -17,7 +18,12 @@ class SudokuScreen extends StatefulWidget {
 }
 
 class _SudokuScreenState extends State<SudokuScreen> {
-  final Random _rng = Random();
+  Color get _blue => Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xff89baff)
+      : const Color(0xff3167b9);
+  bool _paused = false;
+  int _mistakes = 0;
+  bool get _lost => _mistakes >= 3;
 
   Difficulty _difficulty = Difficulty.medium;
   List<List<int>> _givens = Sudoku.emptyGrid();
@@ -56,6 +62,7 @@ class _SudokuScreenState extends State<SudokuScreen> {
 
   Future<void> _restoreOrGenerate() async {
     final save = await _store.getJson('save');
+    if (!mounted) return;
     if (save != null && save['givens'] != null) {
       setState(() {
         _difficulty = Difficulty.values.firstWhere(
@@ -66,6 +73,7 @@ class _SudokuScreenState extends State<SudokuScreen> {
         _solution = _grid2d(save['solution']);
         _grid = _grid2d(save['current']);
         _elapsed = (save['elapsed'] as int?) ?? 0;
+        _mistakes = save['mistakes'] as int? ?? 0;
         _notes.clear();
         final notes = (save['notes'] as Map?) ?? {};
         notes.forEach((k, v) {
@@ -74,7 +82,7 @@ class _SudokuScreenState extends State<SudokuScreen> {
         });
         _loading = false;
       });
-      _startTimer();
+      if (!_lost) _startTimer();
     } else {
       await _generate(_difficulty);
     }
@@ -83,9 +91,9 @@ class _SudokuScreenState extends State<SudokuScreen> {
   Future<void> _generate(Difficulty difficulty) async {
     setState(() => _loading = true);
     _timer?.cancel();
-    // Yield a frame so the spinner shows before the (CPU-heavy) generation.
-    await Future<void>.delayed(const Duration(milliseconds: 16));
-    final puzzle = Sudoku.generate(difficulty, _rng);
+    final puzzle =
+        await loadSudoku(difficulty, _givens.expand((r) => r).join());
+    if (!mounted) return;
     setState(() {
       _difficulty = difficulty;
       _givens = puzzle.givens;
@@ -95,6 +103,9 @@ class _SudokuScreenState extends State<SudokuScreen> {
       _undo.clear();
       _selected = null;
       _elapsed = 0;
+      _mistakes = 0;
+      _paused = false;
+      _noteMode = false;
       _loading = false;
     });
     _persist();
@@ -112,6 +123,7 @@ class _SudokuScreenState extends State<SudokuScreen> {
       'solution': _solution,
       'current': _grid,
       'elapsed': _elapsed,
+      'mistakes': _mistakes,
       'notes': {
         for (final e in _notes.entries)
           if (e.value.isNotEmpty) e.key.toString(): e.value.toList(),
@@ -132,6 +144,8 @@ class _SudokuScreenState extends State<SudokuScreen> {
     if (_isGiven(r, c)) return;
 
     if (_noteMode) {
+      if (_grid[r][c] != 0) return;
+      _undo.add(_Move(sel, 0, Set<int>.from(_notes[sel] ?? {})));
       setState(() {
         final set = _notes.putIfAbsent(sel, () => <int>{});
         if (!set.add(value)) set.remove(value);
@@ -143,6 +157,8 @@ class _SudokuScreenState extends State<SudokuScreen> {
     _undo.add(_Move(sel, _grid[r][c], Set<int>.from(_notes[sel] ?? {})));
     setState(() {
       _grid[r][c] = _grid[r][c] == value ? 0 : value;
+      if (_grid[r][c] != 0 && value != _solution[r][c]) _mistakes++;
+      if (_lost) _timer?.cancel();
       _notes[sel]?.clear();
     });
     if (widget.ctx.settings.hapticsOn) HapticFeedback.selectionClick();
@@ -212,8 +228,9 @@ class _SudokuScreenState extends State<SudokuScreen> {
 
   Future<void> _unlock(String id) async {
     final data = await _store.getJson('achievements');
-    final unlocked =
-        ((data?['unlocked'] as List?) ?? const []).map((e) => e as String).toSet();
+    final unlocked = ((data?['unlocked'] as List?) ?? const [])
+        .map((e) => e as String)
+        .toSet();
     if (unlocked.add(id)) {
       await _store.putJson('achievements', {'unlocked': unlocked.toList()});
     }
@@ -245,8 +262,8 @@ class _SudokuScreenState extends State<SudokuScreen> {
     final choice = await showModalBottomSheet<Difficulty>(
       context: context,
       builder: (c) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             for (final d in Difficulty.values)
               ListTile(
@@ -258,62 +275,121 @@ class _SudokuScreenState extends State<SudokuScreen> {
         ),
       ),
     );
-    if (choice != null) _generate(choice);
+    if (mounted && choice != null) _generate(choice);
   }
 
   @override
   Widget build(BuildContext context) {
-    final tones = Theme.of(context).extension<GameBoxTones>()!;
     return Scaffold(
-      appBar: AppBar(
-        title: TextButton(
-          onPressed: _pickDifficulty,
-          child: Text('数独 · ${_difficulty.label}',
-              style: const TextStyle(
-                  fontWeight: FontWeight.w800, color: GameBoxColors.sudoku)),
-        ),
-        actions: [
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: Text('⏱ ${_fmt(_elapsed)}',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700, color: tones.muted)),
-            ),
-          ),
-        ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : SafeArea(
-              child: Center(
-                child: SingleChildScrollView(
-                  child: ConstrainedBox(
-                    // Keep the board phone-sized and centered on tablets so a
-                    // full-width square grid never overflows the viewport.
-                    constraints: const BoxConstraints(maxWidth: 480),
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _buildGrid(tones),
-                          const SizedBox(height: 18),
-                          _buildPad(tones),
-                          const SizedBox(height: 14),
-                          _buildTools(tones),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+      appBar: AppBar(title: const Text('数独'), actions: [
+        IconButton(
+            tooltip: _paused ? '继续' : '暂停',
+            onPressed: _loading || _lost ? null : _togglePause,
+            icon: Icon(_paused ? Icons.play_arrow : Icons.pause)),
+        IconButton(
+            tooltip: '新游戏',
+            onPressed: _loading ? null : _pickDifficulty,
+            icon: const Icon(Icons.add)),
+      ]),
+      body: SafeArea(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : LayoutBuilder(builder: _layout)),
     );
   }
 
+  Widget _layout(BuildContext context, BoxConstraints constraints) {
+    final tones = Theme.of(context).extension<GameBoxTones>()!;
+    final wide = constraints.maxWidth >= 680;
+    final width = wide
+        ? min(860.0, constraints.maxWidth - 32)
+        : min(480.0, constraints.maxWidth - 24);
+    final boardSize =
+        wide ? min(width * .59, max(250.0, constraints.maxHeight - 76)) : width;
+    final board = SizedBox.square(
+        dimension: boardSize,
+        child: _paused || _lost
+            ? ColoredBox(
+                color: tones.card,
+                child: Center(
+                    child: FilledButton(
+                        onPressed: _lost ? _pickDifficulty : _togglePause,
+                        child: Text(_lost ? '已错 3 次 · 新游戏' : '继续游戏'))))
+            : _buildGrid(tones));
+    final points = Text('得分 $_score',
+        style:
+            TextStyle(color: _blue, fontSize: 18, fontWeight: FontWeight.w600));
+    final status =
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+      Text('错误 $_mistakes/3'),
+      Text(_fmt(_elapsed)),
+      if (!wide)
+        TextButton(onPressed: _pickDifficulty, child: Text(_difficulty.label)),
+    ]);
+    final controls = IgnorePointer(
+        ignoring: _paused || _lost,
+        child: Opacity(
+            opacity: _paused || _lost ? .4 : 1,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              _buildTools(tones),
+              const SizedBox(height: 8),
+              _buildPad(tones, wide),
+            ])));
+    final Widget layout;
+    if (wide) {
+      final sidebar =
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        status,
+        const SizedBox(height: 10),
+        controls,
+        const SizedBox(height: 10),
+        FilledButton(onPressed: _pickDifficulty, child: const Text('新游戏')),
+      ]);
+      layout = Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          for (final d in Difficulty.values)
+            TextButton(
+                onPressed: () => _generate(d),
+                child: Text(d.label,
+                    style: TextStyle(
+                        color: d == _difficulty ? _blue : tones.muted))),
+          const Spacer(),
+          points,
+        ]),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          board,
+          const SizedBox(width: 16),
+          Flexible(
+              child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  child: sidebar)),
+        ]),
+      ]);
+    } else {
+      layout = Column(mainAxisSize: MainAxisSize.min, children: [
+        points,
+        status,
+        board,
+        const SizedBox(height: 24),
+        controls,
+      ]);
+    }
+    return Center(
+        child: SingleChildScrollView(
+            child: SizedBox(width: width, child: layout)));
+  }
+
+  void _togglePause() {
+    setState(() => _paused = !_paused);
+    if (_paused) {
+      _timer?.cancel();
+      _persist();
+    } else {
+      _startTimer();
+    }
+  }
+
   Widget _buildGrid(GameBoxTones tones) {
-    final conflicts = Sudoku.conflicts(_grid);
     final selR = _selected == null ? -1 : _selected! ~/ 9;
     final selC = _selected == null ? -1 : _selected! % 9;
     final selVal = _selected == null ? 0 : _grid[selR][selC];
@@ -323,32 +399,33 @@ class _SudokuScreenState extends State<SudokuScreen> {
       child: Container(
         decoration: BoxDecoration(
           color: tones.card,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: GameBoxColors.sudoku, width: 2),
+          border: Border.all(color: tones.ink, width: 1.5),
         ),
-        padding: const EdgeInsets.all(4),
         child: GridView.builder(
+          padding: EdgeInsets.zero,
           physics: const NeverScrollableScrollPhysics(),
-          gridDelegate:
-              const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 9),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 9),
           itemCount: 81,
           itemBuilder: (context, i) {
             final r = i ~/ 9, c = i % 9;
             final v = _grid[r][c];
             final given = _isGiven(r, c);
             final isSel = i == _selected;
-            final isPeer = !isSel && (r == selR || c == selC ||
-                (r ~/ 3 == selR ~/ 3 && c ~/ 3 == selC ~/ 3));
+            final isPeer = !isSel &&
+                (r == selR ||
+                    c == selC ||
+                    (r ~/ 3 == selR ~/ 3 && c ~/ 3 == selC ~/ 3));
             final sameVal = v != 0 && v == selVal && !isSel;
-            final isConflict = conflicts.contains(i);
+            final isConflict = v != 0 && v != _solution[r][c];
 
             Color bg = Colors.transparent;
             if (isSel) {
-              bg = GameBoxColors.sudoku.withValues(alpha: 0.18);
+              bg = _blue.withValues(alpha: 0.30);
             } else if (sameVal) {
-              bg = GameBoxColors.sudoku.withValues(alpha: 0.12);
+              bg = _blue.withValues(alpha: 0.12);
             } else if (isPeer && _selected != null) {
-              bg = GameBoxColors.sudoku.withValues(alpha: 0.05);
+              bg = _blue.withValues(alpha: 0.08);
             }
 
             return GestureDetector(
@@ -359,13 +436,13 @@ class _SudokuScreenState extends State<SudokuScreen> {
                   border: Border(
                     right: BorderSide(
                       color: (c % 3 == 2 && c != 8)
-                          ? GameBoxColors.sudoku
+                          ? tones.ink
                           : tones.muted.withValues(alpha: 0.2),
                       width: (c % 3 == 2 && c != 8) ? 1.5 : 0.5,
                     ),
                     bottom: BorderSide(
                       color: (r % 3 == 2 && r != 8)
-                          ? GameBoxColors.sudoku
+                          ? tones.ink
                           : tones.muted.withValues(alpha: 0.2),
                       width: (r % 3 == 2 && r != 8) ? 1.5 : 0.5,
                     ),
@@ -376,13 +453,13 @@ class _SudokuScreenState extends State<SudokuScreen> {
                     ? Text(
                         '$v',
                         style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: given ? FontWeight.w900 : FontWeight.w600,
+                          fontSize: 25,
+                          fontWeight: FontWeight.w400,
                           color: isConflict
                               ? Colors.red
                               : given
                                   ? tones.ink
-                                  : GameBoxColors.sudoku,
+                                  : _blue,
                         ),
                       )
                     : _buildNotes(i, tones),
@@ -413,33 +490,58 @@ class _SudokuScreenState extends State<SudokuScreen> {
     );
   }
 
-  Widget _buildPad(GameBoxTones tones) {
-    return Row(
+  Widget _buildPad(GameBoxTones tones, bool wide) {
+    return GridView.count(
+      padding: EdgeInsets.zero,
+      shrinkWrap: true,
+      primary: false,
+      physics: const NeverScrollableScrollPhysics(),
+      crossAxisCount: wide ? 3 : 9,
+      mainAxisSpacing: 5,
+      crossAxisSpacing: 3,
+      childAspectRatio: wide ? 1.38 : .66,
       children: [
         for (var n = 1; n <= 9; n++)
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: GestureDetector(
-                onTap: () => _input(n),
-                child: Container(
-                  height: 46,
-                  decoration: BoxDecoration(
-                    color: tones.card,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  alignment: Alignment.center,
-                  child: Text('$n',
-                      style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          color: GameBoxColors.sudoku)),
-                ),
-              ),
-            ),
-          ),
+          Material(
+              color: wide
+                  ? Color.alphaBlend(_blue.withValues(alpha: .09), tones.card)
+                  : tones.card,
+              borderRadius: BorderRadius.circular(6),
+              child: InkWell(
+                  onTap: () => _input(n),
+                  child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text('$n',
+                            style: TextStyle(
+                                color: _blue, fontSize: wide ? 36 : 26)),
+                        if (!wide)
+                          Text('${_remaining(n)}',
+                              style:
+                                  TextStyle(color: tones.muted, fontSize: 11)),
+                      ])))),
       ],
     );
+  }
+
+  int get _score {
+    var score = 0;
+    for (var r = 0; r < 9; r++) {
+      for (var c = 0; c < 9; c++) {
+        if (!_isGiven(r, c) && _grid[r][c] == _solution[r][c]) score += 100;
+      }
+    }
+    return score;
+  }
+
+  int _remaining(int digit) {
+    var remaining = 9;
+    for (var r = 0; r < 9; r++) {
+      for (var c = 0; c < 9; c++) {
+        if (_grid[r][c] == digit && _solution[r][c] == digit) remaining--;
+      }
+    }
+    return remaining;
   }
 
   Widget _buildTools(GameBoxTones tones) {
@@ -452,22 +554,18 @@ class _SudokuScreenState extends State<SudokuScreen> {
             height: 54,
             margin: const EdgeInsets.symmetric(horizontal: 5),
             decoration: BoxDecoration(
-              color: active
-                  ? GameBoxColors.sudoku.withValues(alpha: 0.12)
-                  : tones.card,
+              color: active ? _blue.withValues(alpha: 0.12) : tones.card,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(icon,
-                    size: 18,
-                    color: active ? GameBoxColors.sudoku : tones.ink),
+                Icon(icon, size: 18, color: active ? _blue : tones.ink),
                 Text(label,
                     style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
-                        color: active ? GameBoxColors.sudoku : tones.muted)),
+                        color: active ? _blue : tones.muted)),
               ],
             ),
           ),

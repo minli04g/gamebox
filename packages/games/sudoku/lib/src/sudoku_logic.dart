@@ -1,6 +1,6 @@
 import 'dart:math';
 
-enum Difficulty { easy, medium, hard }
+enum Difficulty { easy, medium, hard, expert, master, extreme }
 
 extension DifficultyInfo on Difficulty {
   /// Number of pre-filled cells (givens) for each level.
@@ -8,12 +8,18 @@ extension DifficultyInfo on Difficulty {
         Difficulty.easy => 40,
         Difficulty.medium => 32,
         Difficulty.hard => 26,
+        Difficulty.expert => 25,
+        Difficulty.master => 24,
+        Difficulty.extreme => 23,
       };
 
   String get label => switch (this) {
         Difficulty.easy => '简单',
         Difficulty.medium => '中等',
         Difficulty.hard => '困难',
+        Difficulty.expert => '专家',
+        Difficulty.master => '大师',
+        Difficulty.extreme => '极限',
       };
 }
 
